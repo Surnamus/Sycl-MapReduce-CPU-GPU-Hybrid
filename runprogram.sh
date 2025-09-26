@@ -26,77 +26,86 @@ run_experiments() {
   pad_array localsizearrcpuhyb "$NumberOfNs"
   POINTS_FILE="/home/user/project/points.txt"
   truncate -s 0 "$POINTS_FILE"
-  #because the program is using JIT compiler, compile for zero in the first run so that compiler
-  #optimises itself properly and then actually start using the Nstart
+if [ "$increment" -eq 0 ]; then
+  for warmup_round in 1 2 ; do
+    echo "Warmup round $warmup_round"
+    for k in "${Karr[0]}"; do
+        for i in "${!localsizearr[@]}"; do
+            for device in 1 2 3; do
+                echo "First runs, they iterate over K, get rid of JIT warning"
+                 t=$(( warmup_round * 10000 ))
+                echo "Running warmup with N=$t, K=$k, LS=${localsizearr[i]}, BS=${localsizearrcpuhyb[i]}, dev=$device..."
+                # Compute big N
+               
+
+                ./execute.sh "$t" "$k" "${localsizearr[i]}" "${localsizearrcpuhyb[i]}" "$device"
+                /home/user/project/build/project "$t" "$k" "${localsizearr[i]}" "${localsizearrcpuhyb[i]}" "$device" "$metric" 1
+            done
+        done
+    done
+done
+
+else
   for k in "${Karr[@]}"; do
     for i in 1 2 3 4 5; do
-    for device in 1 2 3; do
-      echo "first runs, they iterate over K, get rid of JIT warning"
-      #big N
-       ((t=i*1000000))
-      ./execute.sh "$t" "${k}" "${localsizearr[0]}" "${localsizearrcpuhyb[0]}" "$device"
-     /home/user/project/build/project "$t"  "${k}" "${localsizearr[0]}" "${localsizearrcpuhyb[0]}" "$device" "$metric" 1
-    done
-    done
-    done
-    truncate -s 0 "$POINTS_FILE"
-   file4="/home/user/project/logs/measurements.log"
-    truncate -s 0 "$file4"
-    for k in "${Karr[@]}"; do
-      local N="$N_start"
-      local Ncount="$NumberOfNs"
-      truncate -s 0 "$file3"
-    #truncate -s 0 "$file4"  
-    while [ "$Ncount" -gt 0 ]; do
-      local idx=$(( NumberOfNs - Ncount ))
-      local localsize_elem="${localsizearr[$idx]}"
-      local localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
-      local BINARY=" /home/user/project/build/project"
       for device in 1 2 3; do
-        echo "Running with N=$N, K=$k, LS=$localsize_elem, BS=$localsizecpu_elem, dev=$device..."
+        echo "First runs, they iterate over K, get rid of JIT warning"
+        t=$(( warmup_round * 1000000 ))
+        echo "Running warmup with N=$t, K=$k, LS=${localsizearr[i]}, BS=${localsizearrcpuhyb[i]}, dev=$device..."
 
-        ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
+        # big N
+        ((t=i*1000000))
 
-        /home/user/project/build/project "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0
-                  #int N,int k, int lls,int llsc,int device,int metric,double value
-        #pass that from cpp nad it will work in that way
-        #val=$(./scripts/measure.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric")
-      #  printf "%s %s %s %s %s %s %s\n" \
-     #     "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$val" >> "$POINTS_FILE"
-     #           printf "%s %s %s %s %s %s %s\n" \
-     #     "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$val" >> "$RAWFILE"
-
+        ./execute.sh "$t" "$k" "${localsizearr[0]}" "${localsizearrcpuhyb[0]}" "$device"
+        /home/user/project/build/project "$t" "$k" "${localsizearr[0]}" "${localsizearrcpuhyb[0]}" "$device" "$metric" 1
       done
-
-      N=$(( N + increment ))
-      Ncount=$(( Ncount - 1 ))
-      truncate -s 0 "$file4"  
     done
-        if [ "$increment" -eq 0 ]; then
-    # Create new empty arrays to hold the repeated values
-    local expanded_ls=()
-    local expanded_lscpu=()
-    local idx=0
-    
-    # For each local size in the input, add it to the new arrays 3 times (for device 1, 2, 3)
-    for ls_val in "${localsizearr[@]}"; do
-        lscpu_val="${localsizearrcpuhyb[$idx]}"
-        expanded_ls+=("$ls_val" "$ls_val" "$ls_val")
-        expanded_lscpu+=("$lscpu_val" "$lscpu_val" "$lscpu_val")
-        idx=$((idx + 1))
-    done
-
-    localsize_elem_str="${expanded_ls[*]}"
-    localsizecpu_elem_str="${expanded_lscpu[*]}"
-
-    ./scripts/paramplotter.py "$POINTS_FILE" "$metric" "$increment" "$k" "$localsize_elem_str" "$localsizecpu_elem_str"
-    else
-    python3 ./scripts/paramplotter.py "$POINTS_FILE" "$metric" "$increment" "$k" "$localsize_elem" "$localsizecpu_elem"
-    fi
-    printf "%s"  "----\n" >> "$RAWFILE"
   done
-  cat "$POINTS_FILE" >> "$RAWFILE"
-  echo "Done. All data points written to: $POINTS_FILE"
+fi
+    
+truncate -s 0 "$POINTS_FILE"
+file4="/home/user/project/logs/measurements.log"
+truncate -s 0 "$file4"
+
+for k in "${Karr[@]}"; do
+    local BINARY="/home/user/project/build/project"
+
+    if [ "$increment" -eq 0 ]; then
+        # Use all indices of localsizearr for non-incremental runs
+        for idx in "${!localsizearr[@]}"; do
+            localsize_elem="${localsizearr[$idx]}"
+            localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
+            N=$N_start  # or some fixed N if needed
+
+            for device in 1 2 3; do
+                echo "Running with N=$N, K=$k, LS=$localsize_elem, BS=$localsizecpu_elem, dev=$device..."
+                ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
+                $BINARY "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0
+            done
+        done
+    else
+        # Use NumberOfNs and increment as before
+        local N="$N_start"
+        local Ncount="$NumberOfNs"
+        while [ "$Ncount" -gt 0 ]; do
+            local idx=$(( NumberOfNs - Ncount ))
+            localsize_elem="${localsizearr[$idx]}"
+            localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
+
+            for device in 1 2 3; do
+                echo "Running with N=$N, K=$k, LS=$localsize_elem, BS=$localsizecpu_elem, dev=$device..."
+                ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
+                $BINARY "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0
+            done
+
+            N=$(( N + increment ))
+            Ncount=$(( Ncount - 1 ))
+        done
+    fi
+done
+
+cat "$POINTS_FILE" >> "$RAWFILE"
+echo "Done. All data points written to: $POINTS_FILE"
   
 }
 
@@ -124,9 +133,9 @@ truncate -s 0 "$file3"
 
 rm -rf build/* && cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
 printf "BEGIN" >> "$RAWFILE"
-run_experiments "$N_start" "$increment" "$NumberOfNs" "$metric" Karr[@] localsizearr[@] localsizearrcpuhyb[@]
+#run_experiments "$N_start" "$increment" "$NumberOfNs" "$metric" Karr[@] localsizearr[@] localsizearrcpuhyb[@]
 printf "....."
-run_experiments "$N_start" 0 "${#bs[@]}" "$metric" Karr[@] bs[@] bsc[@]
+run_experiments 5000000 0 "${#bs[@]}" "$metric" Karr[@] bs[@] bsc[@]
 printf "END">>"$RAWFILE"
     truncate -s 0 "$file3"
     truncate -s 0 "$file4"  
