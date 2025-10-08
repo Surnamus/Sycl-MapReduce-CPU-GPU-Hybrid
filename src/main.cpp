@@ -16,10 +16,20 @@ std::string safe_num_to_string(int val) {
     if (val == 0) return "null";
     return std::to_string(val);
 }
-void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value,bool warmup){
+void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value,bool warmup, bool avrg){
     //std::string s="";
     if (warmup) return;
     else{
+        if (avrg){
+            
+        std::ofstream outFile("avrg.txt", std::ios::app); 
+        if (outFile.is_open()){
+            outFile << value <<std::endl;
+            outFile.close();
+
+        }
+
+    }else{
     std::string s = std::to_string(N) + " " + std::to_string(k) + " " + std::to_string(lls) + " " + 
         std::to_string(llsc) + " " + std::to_string(device) + " " +std::to_string(metric) + " " + std::to_string(value);
     
@@ -35,6 +45,7 @@ void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value
         std::cerr << "Error opening file!" << std::endl;
     }
 }
+    }
 }
 void print_mapped_countst(GPU::Mapped* mappedw, size_t setsize, int k) {
     for (size_t i = 0; i < setsize; ++i) {
@@ -93,8 +104,6 @@ std::pair<std::string, std::vector<size_t>> convert(std::vector<std::string> str
 
 
 
-
-
 // MAIN
 
 
@@ -103,7 +112,7 @@ std::pair<std::string, std::vector<size_t>> convert(std::vector<std::string> str
 
 
 int main(int argc, char* argv[]) {
-       if (argc <8) {
+       if (argc <9) {
         std::cerr << "NOT ENOUGH ARGUMENTS IMAGINE LOL"<<std::endl;
         return 1;
     }
@@ -116,6 +125,7 @@ int main(int argc, char* argv[]) {
     int device = std::stoi(argv[5]);
     int metricIndex = std::stoi(argv[6]);
     bool warmup= std::stoi(argv[7]);
+    bool average= std::stoi(argv[8]);
 
     std::vector<std::string> datav = prepare();
     std::cout << "Finished preparing!" << std::endl;
@@ -166,7 +176,7 @@ if (device == 1) {
     profiler.Metric("STOP", metricIndex,false);
     double result = profiler.getSum(metricIndex);
 
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup);
+    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
 
     std::vector<GPU::Mapped> host_mapped(setsize);
     q.memcpy(host_mapped.data(), mappedwm, setsize * sizeof(GPU::Mapped)).wait();
@@ -200,7 +210,7 @@ else if (device == 2) {
     profiler.Metric("STOP", metricIndex,true);
     double result = profiler.getSum(metricIndex);
 
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup);
+    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
     print_mapped_counts(mappedwm, setsize, k);
 
 }
@@ -239,7 +249,7 @@ else {
     profiler.Metric("STOP", metricIndex,true);
     double result = profiler.getSum(metricIndex);
 
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup);
+    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
     print_mapped_counts(mappedwm, setsize, k);
 
 }
