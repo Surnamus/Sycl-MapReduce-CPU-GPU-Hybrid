@@ -22,14 +22,15 @@ void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value
     else{
         if (avrg){
             
-        std::ofstream outFile("avrg.txt", std::ios::app); 
-        if (outFile.is_open()){
-            outFile << value <<std::endl;
-            outFile.close();
+        std::ofstream avgf("/home/user/project/avrg.txt", std::ios::app); 
+        if (avgf.is_open()){
+            avgf << std::to_string(value) <<std::endl;
+            avgf.close();
 
-        }
-
-    }else{
+        }else {
+        std::cerr << "Error opening file!" << std::endl;
+    }
+    }   else{
     std::string s = std::to_string(N) + " " + std::to_string(k) + " " + std::to_string(lls) + " " + 
         std::to_string(llsc) + " " + std::to_string(device) + " " +std::to_string(metric) + " " + std::to_string(value);
     
@@ -44,6 +45,7 @@ void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value
     } else {
         std::cerr << "Error opening file!" << std::endl;
     }
+    return;
 }
     }
 }
@@ -128,7 +130,7 @@ int main(int argc, char* argv[]) {
     bool average= std::stoi(argv[8]);
 
     std::vector<std::string> datav = prepare();
-    std::cout << "Finished preparing!" << std::endl;
+    std::cout << "Finished preparing!" <<average << std::endl;
 
     sycl::device dev = Program_device_selector(device);
     sycl::queue q{dev,sycl::property::queue::enable_profiling() }; 
