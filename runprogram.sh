@@ -29,14 +29,57 @@ run_experiments() {
     POINTS_FILE="/home/user/project/points.txt"
     AVRGS_FILE="/home/user/project/avrg.txt"   # binary will append here when avrg=true
     : > "$POINTS_FILE"
-    : > "$AVRGS_FILE"   # create/truncate so tail picks latest runs (optional; keep if you want fresh file)
+    : > "$AVRGS_FILE"   
 
     file4="/home/user/project/logs/measurements.log"
     truncate -s 0 "$file4"
 
     local BINARY="/home/user/project/build/project"
 
+    # Warmup config (tweak if needed)
+    local DO_WARMUP=1       # set to 0 to disable warmup phase
+    local WARMUP_REPEATS=1   # how many times to call the binary for warmup per combo
+
     for k in "${Karr[@]}"; do
+
+        if [ "$DO_WARMUP" -eq 1 ]; then
+            if [ "$increment" -eq 0 ]; then
+                # iterate all local sizes (non-incremental warmup)
+                for idx in "${!localsizearr[@]}"; do
+                    localsize_elem="${localsizearr[$idx]}"
+                    localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
+                    N=$N_start
+                    for device in 1 2 3; do
+                        echo "WARMUP: N=$N K=$k LS=$localsize_elem LScpu=$localsizecpu_elem dev=$device" | tee -a "$file4"
+                        ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
+                        for ((w=1; w<=WARMUP_REPEATS; w++)); do
+                            # warmup flag = 1, average flag = 0
+                            "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 1 0
+                        done
+                    done
+                done
+            else
+                # incrementing case: iterate N values and corresponding local sizes
+                local Ntmp="$N_start"
+                local Ncounttmp="$NumberOfNs"
+                local idxtmp=0
+                while [ "$Ncounttmp" -gt 0 ]; do
+                    localsize_elem="${localsizearr[$idxtmp]}"
+                    localsizecpu_elem="${localsizearrcpuhyb[$idxtmp]}"
+                    for device in 1 2 3; do
+                        echo "WARMUP: N=$Ntmp K=$k LS=$localsize_elem LScpu=$localsizecpu_elem dev=$device" | tee -a "$file4"
+                        ./execute.sh "$Ntmp" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
+                        for ((w=1; w<=WARMUP_REPEATS; w++)); do
+                            "$BINARY" "$Ntmp" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 1 0
+                        done
+                    done
+                    Ntmp=$((Ntmp + increment))
+                    Ncounttmp=$((Ncounttmp - 1))
+                    idxtmp=$((idxtmp + 1))
+                done
+            fi
+        fi
+
         if [ "$increment" -eq 0 ]; then
             for idx in "${!localsizearr[@]}"; do
                 localsize_elem="${localsizearr[$idx]}"
@@ -49,7 +92,7 @@ run_experiments() {
 
                     if [ "$average" -eq 1 ]; then
                         # run 15 times with avrg flag set (1)
-                        truncate -s 0 "$AVRGS_FILE" 
+                        truncate -s 0 "$AVRGS_FILE"
                         for z in $(seq 1 15); do
                             "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
                         done
@@ -57,14 +100,11 @@ run_experiments() {
                         avg="$(tail -n 15 "$AVRGS_FILE" | awk '{sum+=$1} END{ if (NR>0) printf "%.10g", sum/NR; else print "0"}')"
                         printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$POINTS_FILE"
                     else
-                        # single run with avrg=0
                         "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
-                        # binary in non-avrg mode is expected to write the appropriate line(s) to points.txt itself
                     fi
                 done
             done
 
-            # expand arrays and call plotter (same as before)
             local expanded_ls=()
             local expanded_lscpu=()
             local idx2=0
@@ -78,7 +118,7 @@ run_experiments() {
             localsize_elem_str="${expanded_ls[*]}"
             localsizecpu_elem_str="${expanded_lscpu[*]}"
 
-            ./scripts/paramplotter.py "$POINTS_FILE" "$metric" "$increment" "$k" "$localsize_elem_str" "$localsizecpu_elem_str"
+            #./scripts/paramplotter.py "$POINTS_FILE" "$metric" "$increment" "$k" "$localsize_elem_str" "$localsizecpu_elem_str"
 
         else
             local N="$N_start"
@@ -94,11 +134,17 @@ run_experiments() {
                     ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
 
                     if [ "$average" -eq 1 ]; then
+                        truncate -s 0 "$AVRGS_FILE"
                         for z in $(seq 1 15); do
                             "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
                         done
+                        #fix averaging by truncating for each run
                         avg="$(tail -n 15 "$AVRGS_FILE" | awk '{sum+=$1} END{ if (NR>0) printf "%.10g", sum/NR; else print "0"}')"
                         printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$POINTS_FILE"
+                        printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$RAWFILE"
+                        printf '%s %s %s %s %s %s %s\n' "-----" >> "/home/user/project/avrgdata.txt"
+
+
                     else
                         "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
                     fi
@@ -108,11 +154,12 @@ run_experiments() {
                 Ncount=$((Ncount - 1))
             done
         fi
+        cat "$POINTS_FILE" >> "$RAWFILE"
         truncate -s 0 "$POINTS_FILE"
     done
 
     cat "$POINTS_FILE" >> "$RAWFILE"
-    echo "Done. All data points written to: $POINTS_FILE"
+    echo "Done. All data points written to: $RAWFILE"
 }
 
 echo 'N start (initial N):'
@@ -139,12 +186,12 @@ truncate -s 0 "$file3"
 
 #rm -rf build/* && cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
 printf "BEGIN" >> "$RAWFILE"
-# call using your variable values; average = 0 (no averaging)
-run_experiments "$N_start" "$increment" "$NumberOfNs" "$metric" 1 Karr[@] localsizearr[@] localsizearrcpuhyb[@]
+# call using  variable values; average = 0 (no averaging)
+#run_experiments "$N_start" "$increment" "$NumberOfNs" "$metric" 1 Karr[@] localsizearr[@] localsizearrcpuhyb[@]
 printf ".....\n"
 
 # example concrete call; average = 1 (do averaging)
-#run_experiments 5000000 0 "${#bs[@]}" "$metric" 1 Karr[@] bs[@] bsc[@]
+run_experiments 5000000 0 "${#bs[@]}" "$metric" 1 Karr[@] bs[@] bsc[@]
 printf "END">>"$RAWFILE"
     truncate -s 0 "$"
     truncate -s 0 "$file4"  

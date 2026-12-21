@@ -23,9 +23,20 @@ void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value
         if (avrg){
             
         std::ofstream avgf("/home/user/project/avrg.txt", std::ios::app); 
-        if (avgf.is_open()){
+        std::ofstream avgfd("/home/user/project/avrgdata.txt", std::ios::app);
+        std::ofstream avgfdplt("/home/user/project/avrgdataforK.txt", std::ios::app); 
+        std::string s = " " + std::to_string(N) + " " + std::to_string(k) + " " + std::to_string(lls) + " " + 
+        std::to_string(llsc) + " " + std::to_string(device) + " " +std::to_string(metric) + " ";
+        if (avgf.is_open() && avgfd.is_open() && avgfdplt.is_open()){
+
             avgf << std::to_string(value) <<std::endl;
+            avgfd << std::to_string(value) << s <<std::endl;
+            avgfdplt << std::to_string(value) << s <<std::endl;
+
             avgf.close();
+            avgfd.close();
+            avgfdplt.close();
+
 
         }else {
         std::cerr << "Error opening file!" << std::endl;
