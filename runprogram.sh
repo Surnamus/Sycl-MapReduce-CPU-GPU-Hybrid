@@ -1,198 +1,153 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+cd -- "$(dirname -- "$0")"
 
-# pad_array utility
-file3="/home/user/project/points.txt"
-RAWFILE="/home/user/project/DATA.txt"
+mode=run
+case ${1:-} in
+    --dry-run|--detach|--worker) mode=$1; shift ;;
+esac
+config=${1:-configs.json}
+BINARY="$PWD/build/project"
+REPETITIONS=15
+devices=("" GPU CPU HYBRID)
 
-pad_array() {
-  local -n arr=$1
-  local target_len=$2
-  while [ "${#arr[@]}" -lt "$target_len" ]; do
-    arr+=("${arr[-1]}")
-  done
+# Validate the entire queue before touching the dataset or creating results.
+plan=$(python3 - "$config" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf8") as f:
+    experiments = json.load(f)["experiments"]
+if not isinstance(experiments, list) or not experiments:
+    sys.exit("Expected a nonempty experiments array")
+seen = set()
+for i, exp in enumerate(experiments, 1):
+    def require(ok, message):
+        if not ok:
+            sys.exit(f"Experiment {i}: {message}")
+    k, cpu, gpu, n, step = (exp[key] for key in ("K","CPUBLOCK","GPBLOCK","N","N_STEP"))
+    require(all(type(x) is int for x in (k,n,step)), "expected integer K, N and N_STEP")
+    require(1 <= k <= 64 and k <= n <= 5000000 and 0 <= step <= 5000000,
+            "invalid K, N or N_STEP")
+    def blocks(value):
+        values = value if isinstance(value, list) else [value]
+        require(values and all(type(v) is int and 1 <= v <= 512 for v in values),
+                "block sizes must be integers from 1 to 512")
+        return values
+    cpu, gpu = blocks(cpu), blocks(gpu)
+    require(len(cpu) == len(gpu), "CPU and GPU arrays must have equal lengths")
+    require(not step or len(cpu) == 1, "N sweep requires fixed blocks")
+    require(len(set(zip(cpu,gpu))) == len(cpu), "duplicate block pair")
+    label = f"BLconst_CPU{cpu[0]}_GPU{gpu[0]}" if step else f"Nconst_{n}"
+    name = f"K_{k}_{label}"
+    require(name not in seen, "duplicate output group")
+    seen.add(name)
+    print(k, n, step, ",".join(map(str,cpu)), ",".join(map(str,gpu)), name)
+PY
+)
+mapfile -t experiments <<< "$plan"
+
+if [[ $mode == --detach ]]; then
+    session=maturski
+    if tmux has-session -t "=maturski" 2>/dev/null; then
+        session="maturski-$(date +%Y%m%d_%H%M%S_%6N)"
+    fi
+    tmux new-session -d -s "$session" -c "$PWD" bash ./runprogram.sh --worker "$config"
+    echo "Started $session. Check with: tmux attach -t $session"
+    exit 0
+fi
+if [[ $mode == --worker ]]; then
+    tmux set-option -p remain-on-exit on
+fi
+if [[ $mode != --dry-run ]]; then
+    # Preparation and verification use shared working files.
+    exec 9<./runprogram.sh
+    flock -n 9 || { echo "An experiment is already running." >&2; exit 1; }
+    trap 'echo "Stopped (status $?). Completed CSV rows are preserved." >&2' ERR
+    trap 'echo "Cancelled. Completed CSV rows are preserved."; exit 130' INT TERM HUP
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel 4
+    mkdir -p results/experiments
+    run_id=$(date +%Y%m%d_%H%M%S_%6N)
+    run_dir="$PWD/results/experiments/$run_id"
+    mkdir "$run_dir"
+    mkdir "$run_dir"/{raw,averaged,plots}
+    echo "Results: $run_dir"
+fi
+
+save_average() {
+    local file=$1 n=$2 k=$3 cpu=$4 gpu=$5 device=$6
+    tail -n "$REPETITIONS" "$file" | awk -F, -v count="$REPETITIONS" \
+        -v key="$k,$n,$cpu,$gpu,$device" '
+        NF != 7 || ($1 FS $2 FS $3 FS $4 FS $5) != key || $6 != NR ||
+            $7 !~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ { bad=1 }
+        { sum += $7 }
+        END {
+            if (bad || NR != count) {
+                print "Incomplete or inconsistent measurement group: " key > "/dev/stderr"
+                exit 1
+            }
+            printf "%s,%d,%.17g\n", key, count, sum/count
+        }'
 }
 
+plot_errors=0
 run_experiments() {
-    local N_start=$1
-    local increment=$2
-    local NumberOfNs=$3
-    local metric=$4
-    local average=${5:-0}    # 0 or 1
-    shift 5
-    local -a Karr=("${!1}")
-    local -a localsizearr=("${!2}")
-    local -a localsizearrcpuhyb=("${!3}")
+    local k=$1 N_start=$2 increment=$3 name=$6
+    local -a cpu_blocks gpu_blocks
+    IFS=, read -ra cpu_blocks <<< "$4"
+    IFS=, read -ra gpu_blocks <<< "$5"
+    local NumberOfNs=${#cpu_blocks[@]}
+    if (( increment )); then
+        NumberOfNs=$(( (5000000 - N_start) / increment + 1 ))
+    fi
+    if [[ $mode == --dry-run ]]; then
+        echo "$name start=$N_start step=$increment points=$NumberOfNs CPU=$4 GPU=$5 measurements=$((NumberOfNs * 3 * REPETITIONS))"
+        return
+    fi
 
-    pad_array localsizearr "$NumberOfNs"
-    pad_array localsizearrcpuhyb "$NumberOfNs"
-    POINTS_FILE="/home/user/project/points.txt"
-    AVRGS_FILE="/home/user/project/avrg.txt"   # binary will append here when avrg=true
-    : > "$POINTS_FILE"
-    : > "$AVRGS_FILE"   
+    local raw="$run_dir/raw/${name}_$run_id.csv"
+    local averaged="$run_dir/averaged/${name}_$run_id.csv"
+    echo 'K,N,CPU_BLOCK,GPU_BLOCK,DEVICE,REPETITION,TIME_MS' > "$raw"
+    echo 'K,N,CPU_BLOCK,GPU_BLOCK,DEVICE,SAMPLES,AVG_TIME_MS' > "$averaged"
 
-    file4="/home/user/project/logs/measurements.log"
-    truncate -s 0 "$file4"
-
-    local BINARY="/home/user/project/build/project"
-
-    # Warmup config (tweak if needed)
-    local DO_WARMUP=1       # set to 0 to disable warmup phase
-    local WARMUP_REPEATS=1   # how many times to call the binary for warmup per combo
-
-    for k in "${Karr[@]}"; do
-
-        if [ "$DO_WARMUP" -eq 1 ]; then
-            if [ "$increment" -eq 0 ]; then
-                # iterate all local sizes (non-incremental warmup)
-                for idx in "${!localsizearr[@]}"; do
-                    localsize_elem="${localsizearr[$idx]}"
-                    localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
-                    N=$N_start
-                    for device in 1 2 3; do
-                        echo "WARMUP: N=$N K=$k LS=$localsize_elem LScpu=$localsizecpu_elem dev=$device" | tee -a "$file4"
-                        ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
-                        for ((w=1; w<=WARMUP_REPEATS; w++)); do
-                            # warmup flag = 1, average flag = 0
-                            "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 1 0
-                        done
+    # Warm up all points first, then measure each device in separate processes.
+    local warmup idx block_idx N cpu gpu device z
+    for warmup in 1 0; do
+        for ((idx=0; idx<NumberOfNs; idx++)); do
+            N=$((N_start + idx * increment))
+            block_idx=$((increment ? 0 : idx))
+            cpu=${cpu_blocks[block_idx]}
+            gpu=${gpu_blocks[block_idx]}
+            for device in 1 2 3; do
+                echo "[$index/${#experiments[@]}] K=$k N=$N CPU=$cpu GPU=$gpu ${devices[device]} warmup=$warmup"
+                ./execute.sh "$N" "$k" "$gpu" "$cpu" "$device"
+                local -a args=("$N" "$k" "$gpu" "$cpu" "$device" 0)
+                if (( warmup )); then
+                    "$BINARY" "${args[@]}" 1 0 "$raw"
+                else
+                    for ((z=1; z<=REPETITIONS; z++)); do
+                        echo "[$index/${#experiments[@]}] K=$k N=$N ${devices[device]} $z/$REPETITIONS"
+                        "$BINARY" "${args[@]}" 0 "$z" "$raw"
                     done
-                done
-            else
-                # incrementing case: iterate N values and corresponding local sizes
-                local Ntmp="$N_start"
-                local Ncounttmp="$NumberOfNs"
-                local idxtmp=0
-                while [ "$Ncounttmp" -gt 0 ]; do
-                    localsize_elem="${localsizearr[$idxtmp]}"
-                    localsizecpu_elem="${localsizearrcpuhyb[$idxtmp]}"
-                    for device in 1 2 3; do
-                        echo "WARMUP: N=$Ntmp K=$k LS=$localsize_elem LScpu=$localsizecpu_elem dev=$device" | tee -a "$file4"
-                        ./execute.sh "$Ntmp" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
-                        for ((w=1; w<=WARMUP_REPEATS; w++)); do
-                            "$BINARY" "$Ntmp" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 1 0
-                        done
-                    done
-                    Ntmp=$((Ntmp + increment))
-                    Ncounttmp=$((Ncounttmp - 1))
-                    idxtmp=$((idxtmp + 1))
-                done
-            fi
-        fi
-
-        if [ "$increment" -eq 0 ]; then
-            for idx in "${!localsizearr[@]}"; do
-                localsize_elem="${localsizearr[$idx]}"
-                localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
-                N=$N_start
-
-                for device in 1 2 3; do
-                    echo "Running with N=$N, K=$k, LS=$localsize_elem, BS=$localsizecpu_elem, dev=$device..." | tee -a "$file4"
-                    ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
-
-                    if [ "$average" -eq 1 ]; then
-                        # run 15 times with avrg flag set (1)
-                        truncate -s 0 "$AVRGS_FILE"
-                        for z in $(seq 1 15); do
-                            "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
-                        done
-                        # compute average from last 15 lines of avrg.txt
-                        avg="$(tail -n 15 "$AVRGS_FILE" | awk '{sum+=$1} END{ if (NR>0) printf "%.10g", sum/NR; else print "0"}')"
-                        printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$POINTS_FILE"
-                    else
-                        "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
-                    fi
-                done
+                    save_average "$raw" "$N" "$k" "$cpu" "$gpu" "${devices[device]}" >> "$averaged"
+                fi
             done
-
-            local expanded_ls=()
-            local expanded_lscpu=()
-            local idx2=0
-            for ls_val in "${localsizearr[@]}"; do
-                lscpu_val="${localsizearrcpuhyb[$idx2]}"
-                expanded_ls+=("$ls_val" "$ls_val" "$ls_val")
-                expanded_lscpu+=("$lscpu_val" "$lscpu_val" "$lscpu_val")
-                idx2=$((idx2 + 1))
-            done
-
-            localsize_elem_str="${expanded_ls[*]}"
-            localsizecpu_elem_str="${expanded_lscpu[*]}"
-
-            #./scripts/paramplotter.py "$POINTS_FILE" "$metric" "$increment" "$k" "$localsize_elem_str" "$localsizecpu_elem_str"
-
-        else
-            local N="$N_start"
-            local Ncount="$NumberOfNs"
-
-            while [ "$Ncount" -gt 0 ]; do
-                local idx=$((NumberOfNs - Ncount))
-                localsize_elem="${localsizearr[$idx]}"
-                localsizecpu_elem="${localsizearrcpuhyb[$idx]}"
-
-                for device in 1 2 3; do
-                    echo "Running with N=$N, K=$k, LS=$localsize_elem, BS=$localsizecpu_elem, dev=$device..." | tee -a "$file4"
-                    ./execute.sh "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device"
-
-                    if [ "$average" -eq 1 ]; then
-                        truncate -s 0 "$AVRGS_FILE"
-                        for z in $(seq 1 15); do
-                            "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
-                        done
-                        #fix averaging by truncating for each run
-                        avg="$(tail -n 15 "$AVRGS_FILE" | awk '{sum+=$1} END{ if (NR>0) printf "%.10g", sum/NR; else print "0"}')"
-                        printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$POINTS_FILE"
-                        printf '%s %s %s %s %s %s %s\n' "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" "$avg" >> "$RAWFILE"
-                        printf '%s %s %s %s %s %s %s\n' "-----" >> "/home/user/project/avrgdata.txt"
-
-
-                    else
-                        "$BINARY" "$N" "$k" "$localsize_elem" "$localsizecpu_elem" "$device" "$metric" 0 "$average"
-                    fi
-                done
-
-                N=$((N + increment))
-                Ncount=$((Ncount - 1))
-            done
-        fi
-        cat "$POINTS_FILE" >> "$RAWFILE"
-        truncate -s 0 "$POINTS_FILE"
+        done
     done
-
-    cat "$POINTS_FILE" >> "$RAWFILE"
-    echo "Done. All data points written to: $RAWFILE"
+    if ! python3 scripts/csvplotter.py "$raw" "$averaged"; then
+        echo "Plotting failed for $name. CSVs saved. Continuing." >&2
+        plot_errors=$((plot_errors+1))
+    fi
 }
 
-echo 'N start (initial N):'
-read N_start
-echo 'increment:'
-read increment
-echo 'NumberOfNs:'
-read NumberOfNs
-
-echo 'K(s) (space-separated):'
-read -a Karr
-echo 'local_size,only one:'
-read -a localsizearr
-echo 'local_size if hybrid, for cpu,only one:'
-read -a localsizearrcpuhyb
-echo 'metric (single number, e.g. 0..6):'
-read metric
-
-echo "the second case, input the localsizes for gpu (up to 512) :"
-read -a bs
-echo "the second case, input the localizes for cpu (up to 512), same size as bsc:"
-read -a bsc
-truncate -s 0 "$file3"
-
-#rm -rf build/* && cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
-printf "BEGIN" >> "$RAWFILE"
-# call using  variable values; average = 0 (no averaging)
-#run_experiments "$N_start" "$increment" "$NumberOfNs" "$metric" 1 Karr[@] localsizearr[@] localsizearrcpuhyb[@]
-printf ".....\n"
-
-# example concrete call; average = 1 (do averaging)
-run_experiments 5000000 0 "${#bs[@]}" "$metric" 1 Karr[@] bs[@] bsc[@]
-printf "END">>"$RAWFILE"
-    truncate -s 0 "$"
-    truncate -s 0 "$file4"  
-    ./scripts/outcleaner.sh
+index=0
+for experiment in "${experiments[@]}"; do
+    index=$((index+1))
+    read -r k n step cpu_list gpu_list group <<< "$experiment"
+    run_experiments "$k" "$n" "$step" "$cpu_list" "$gpu_list" "$group"
+done
+if [[ $mode != --dry-run ]]; then
+    if [[ $mode == --worker && $plot_errors == 0 ]]; then
+        tmux set-option -p remain-on-exit off
+    fi
+    echo "Finished ${#experiments[@]} experiments. Plot failures: $plot_errors. Results: $run_dir"
+fi

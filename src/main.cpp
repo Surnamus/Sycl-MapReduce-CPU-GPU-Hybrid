@@ -2,6 +2,9 @@
 //fix plotter
 #include <CL/sycl.hpp>
 #include <iostream>
+#include <iomanip>
+#include <limits>
+#include <cmath>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -16,50 +19,18 @@ std::string safe_num_to_string(int val) {
     if (val == 0) return "null";
     return std::to_string(val);
 }
-void POINTSFILE(int N,int k, int lls,int llsc,int device,int metric,double value,bool warmup, bool avrg){
-    //std::string s="";
-    if (warmup) return;
-    else{
-        if (avrg){
-            
-        std::ofstream avgf("/home/user/project/avrg.txt", std::ios::app); 
-        std::ofstream avgfd("/home/user/project/avrgdata.txt", std::ios::app);
-        std::ofstream avgfdplt("/home/user/project/avrgdataforK.txt", std::ios::app); 
-        std::string s = " " + std::to_string(N) + " " + std::to_string(k) + " " + std::to_string(lls) + " " + 
-        std::to_string(llsc) + " " + std::to_string(device) + " " +std::to_string(metric) + " ";
-        if (avgf.is_open() && avgfd.is_open() && avgfdplt.is_open()){
-
-            avgf << std::to_string(value) <<std::endl;
-            avgfd << std::to_string(value) << s <<std::endl;
-            avgfdplt << std::to_string(value) << s <<std::endl;
-
-            avgf.close();
-            avgfd.close();
-            avgfdplt.close();
-
-
-        }else {
-        std::cerr << "Error opening file!" << std::endl;
-    }
-    }   else{
-    std::string s = std::to_string(N) + " " + std::to_string(k) + " " + std::to_string(lls) + " " + 
-        std::to_string(llsc) + " " + std::to_string(device) + " " +std::to_string(metric) + " " + std::to_string(value);
-    
-    std::ofstream outFile("points.txt", std::ios::app); 
-    std::ofstream outFileD("DATA.txt", std::ios::app); 
-    if (outFile.is_open() && outFileD.is_open() ) {
-        outFile << s << std::endl;
-        outFile.close();
-        outFileD << s << std::endl;
-        outFileD.close();
-        std::cout << "Content appended to file." << std::endl;
-    } else {
-        std::cerr << "Error opening file!" << std::endl;
-    }
-    return;
+bool writeMeasurement(const char* path, size_t k, size_t n, size_t cpuBlock,
+                      size_t gpuBlock, int device, int repetition, double timeMs) {
+    const char* devices[] = {"", "GPU", "CPU", "HYBRID"};
+    if (!std::isfinite(timeMs) || timeMs < 0) return false;
+    std::ofstream out(path, std::ios::app);
+    out << k << ',' << n << ',' << cpuBlock << ',' << gpuBlock << ','
+        << devices[device] << ',' << repetition << ','
+        << std::setprecision(std::numeric_limits<double>::max_digits10) << timeMs << '\n';
+    out.close();
+    return out.good();
 }
-    }
-}
+
 void print_mapped_countst(GPU::Mapped* mappedw, size_t setsize, int k) {
     for (size_t i = 0; i < setsize; ++i) {
         if (mappedw[i].v > 0 && mappedw[i].word[0] != '\0') {
@@ -125,8 +96,8 @@ std::pair<std::string, std::vector<size_t>> convert(std::vector<std::string> str
 
 
 int main(int argc, char* argv[]) {
-       if (argc <9) {
-        std::cerr << "NOT ENOUGH ARGUMENTS IMAGINE LOL"<<std::endl;
+    if (argc != 10) {
+        std::cerr << "Usage: project N K GPU_BLOCK CPU_BLOCK DEVICE 0 WARMUP REPETITION RAW_CSV"<<std::endl;
         return 1;
     }
 
@@ -138,12 +109,25 @@ int main(int argc, char* argv[]) {
     int device = std::stoi(argv[5]);
     int metricIndex = std::stoi(argv[6]);
     bool warmup= std::stoi(argv[7]);
-    bool average= std::stoi(argv[8]);
+    const int repetition = std::stoi(argv[8]);
+    const size_t gpuBlock = localsize;
+    if (device < 1 || device > 3 || metricIndex != 0 || k == 0 ||
+        k > GPU::MAXK || k > CPU::MAXK || N < k || N > 5000000 ||
+        !localsize || !lssc || (!warmup && repetition < 1)) {
+        std::cerr << "Invalid experiment arguments\n";
+        return 1;
+    }
+    double result = 0;
+
 
     std::vector<std::string> datav = prepare();
-    std::cout << "Finished preparing!" <<average << std::endl;
+    std::cout << "Finished preparing!" << std::endl;
 
     sycl::device dev = Program_device_selector(device);
+    if ((device == 2 && !dev.is_cpu()) || (device != 2 && !dev.is_gpu())) {
+        std::cerr << "Requested device unavailable, refusing to mislabel timing\n";
+        return 1;
+    }
     sycl::queue q{dev,sycl::property::queue::enable_profiling() }; 
 
     auto datadev = convert(datav);
@@ -187,9 +171,7 @@ if (device == 1) {
     profiler.Metric("START", metricIndex,false);
     e_red.wait();
     profiler.Metric("STOP", metricIndex,false);
-    double result = profiler.getSum(metricIndex);
-
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
+    result = profiler.getSum(metricIndex);
 
     std::vector<GPU::Mapped> host_mapped(setsize);
     q.memcpy(host_mapped.data(), mappedwm, setsize * sizeof(GPU::Mapped)).wait();
@@ -221,9 +203,7 @@ else if (device == 2) {
     profiler.Metric("START", metricIndex,true);
     e_red.wait();
     profiler.Metric("STOP", metricIndex,true);
-    double result = profiler.getSum(metricIndex);
-
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
+    result = profiler.getSum(metricIndex);
     print_mapped_counts(mappedwm, setsize, k);
 
 }
@@ -260,14 +240,16 @@ else {
     profiler.Metric("START", metricIndex,true);
     e_red.wait();
     profiler.Metric("STOP", metricIndex,true);
-    double result = profiler.getSum(metricIndex);
-
-    POINTSFILE(N,k,localsize,lssc,device,metricIndex,result,warmup,average);
+    result = profiler.getSum(metricIndex);
     print_mapped_counts(mappedwm, setsize, k);
 
 }
     sycl::free(flat_data, q);
     sycl::free(mappedwm, q);
+    if (!warmup && !writeMeasurement(argv[9], k, N, lssc, gpuBlock, device, repetition, result)) {
+        std::cerr << "Failed to save measurement to " << argv[9] << '\n';
+        return 1;
+    }
 }
 
 
